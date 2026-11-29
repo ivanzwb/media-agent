@@ -1,6 +1,9 @@
+import json
 import types
+from datetime import date
 from pathlib import Path
 
+import pytest
 from PIL import Image
 
 from app.wechat import html as H
@@ -141,6 +144,38 @@ def test_client_upload_draft_publish(monkeypatch, tmp_path):
     assert cli.add_material("image", img)["media_id"] == "MID"
     assert cli.add_draft([{"title": "t"}]) == "DRAFT1"
     assert cli.freepublish_submit("DRAFT1") == "42"
+
+
+def test_client_analytics_use_one_day_and_comments_validate_count(monkeypatch):
+    calls = []
+
+    def get(url, params=None, timeout=None):
+        if url.endswith("/token"):
+            return _Resp({"access_token": "TOK", "expires_in": 7200})
+        calls.append(("GET", url, params))
+        return _Resp({"total_count": 1, "comment": []})
+
+    def post(url, params=None, content=None, **kwargs):
+        calls.append(("POST", url, json.loads(content.decode("utf-8"))))
+        return _Resp({"list": []})
+
+    monkeypatch.setattr(C, "httpx", types.SimpleNamespace(get=get, post=post))
+    cli = C.WeChatClient("appid", "secret")
+    assert cli.get_article_total_detail(date(2026, 11, 2)) == {"list": []}
+    assert cli.get_article_read("2026-11-02") == {"list": []}
+    assert cli.get_article_share("2026-11-02") == {"list": []}
+    assert calls[0] == (
+        "POST", f"{C._DATACUBE_API}/getarticletotaldetail",
+        {"begin_date": "2026-11-02", "end_date": "2026-11-02"},
+    )
+    assert cli.list_comments("msg-data", 1, 0, 20)["total_count"] == 1
+    comment_call = calls[-1]
+    assert comment_call[0] == "GET"
+    assert comment_call[1] == f"{C._API}/comment/list"
+    assert comment_call[2]["msg_data_id"] == "msg-data"
+    assert comment_call[2]["count"] == 20
+    with pytest.raises(ValueError):
+        cli.list_comments("msg-data", 1, 0, 51)
 
 
 def test_client_raises_on_errcode(monkeypatch):

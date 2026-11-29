@@ -14,6 +14,16 @@ import yaml
 
 logger = logging.getLogger(__name__)
 
+ORIGIN_MANUAL = "manual"
+ORIGIN_EVOLUTION = "evolution"
+MANUAL_STATE_DEFAULT = "default"
+MANUAL_STATE_EDITED = "edited_by_user"
+MANUAL_STATE_ENABLED = "enabled_by_user"
+MANUAL_STATE_DISABLED = "disabled_by_user"
+HEALTH_UNKNOWN = "unknown"
+HEALTH_HEALTHY = "healthy"
+HEALTH_FAILING = "failing"
+
 _UA = {"User-Agent": "media-agent/0.1 (+https://localhost)"}
 
 
@@ -59,6 +69,20 @@ class SourceConfig:
     max_pages: int = 3     # for scrape list: follow N pagination pages
     render_js: bool = False  # render with Playwright only for SPA/SSR sites (opt-in)
     enabled: bool = True
+    origin: str = ORIGIN_MANUAL
+    manual_state: str = MANUAL_STATE_DEFAULT
+    recommended_topics: list[str] = field(default_factory=list)
+    recommend_reason: str = ""
+    first_verified_at: str | None = None
+    last_verified_at: str | None = None
+    last_success_at: str | None = None
+    last_failure_at: str | None = None
+    success_count: int = 0
+    failure_count: int = 0
+    consecutive_failures: int = 0
+    success_rate: float | None = None
+    health_status: str = HEALTH_UNKNOWN
+    last_error: str = ""
 
 
 @dataclass
@@ -77,6 +101,27 @@ class FeedsConfig:
             return None
         self.sources.append(src)
         return src
+
+
+def _as_int(value, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _as_float(value) -> float | None:
+    if value is None or str(value).strip() == "":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _as_optional_text(value) -> str | None:
+    text = str(value or "").strip()
+    return text or None
 
 
 # ── Thread-level lock for feeds.yaml ─────────────────────────────────
@@ -118,6 +163,9 @@ def load_feeds(path: Path | str) -> FeedsConfig:
         mode = s.get("mode")
         if not mode:
             mode = "single"
+        recommended = s.get("recommended_topics") or []
+        if not isinstance(recommended, list):
+            recommended = []
         sources.append(SourceConfig(
             name=s["name"], type=s["type"], url=s["url"],
             topics=s.get("topics", []), mode=mode,
@@ -126,6 +174,23 @@ def load_feeds(path: Path | str) -> FeedsConfig:
             max_pages=int(s.get("max_pages", 3) or 3),
             render_js=bool(s.get("render_js", False)),
             enabled=s.get("enabled", True),
+            origin=str(s.get("origin") or ORIGIN_MANUAL),
+            manual_state=str(s.get("manual_state") or MANUAL_STATE_DEFAULT),
+            recommended_topics=[
+                str(item).strip() for item in recommended
+                if str(item).strip()
+            ],
+            recommend_reason=str(s.get("recommend_reason") or ""),
+            first_verified_at=_as_optional_text(s.get("first_verified_at")),
+            last_verified_at=_as_optional_text(s.get("last_verified_at")),
+            last_success_at=_as_optional_text(s.get("last_success_at")),
+            last_failure_at=_as_optional_text(s.get("last_failure_at")),
+            success_count=_as_int(s.get("success_count")),
+            failure_count=_as_int(s.get("failure_count")),
+            consecutive_failures=_as_int(s.get("consecutive_failures")),
+            success_rate=_as_float(s.get("success_rate")),
+            health_status=str(s.get("health_status") or HEALTH_UNKNOWN),
+            last_error=str(s.get("last_error") or ""),
         ))
     return FeedsConfig(topics=topics, sources=sources)
 
@@ -153,6 +218,33 @@ def _build_feeds_data(config: FeedsConfig) -> dict:
                 entry["max_pages"] = s.max_pages
             if s.render_js:
                 entry["render_js"] = s.render_js
+        if s.origin != ORIGIN_MANUAL:
+            entry["origin"] = s.origin
+        if s.manual_state != MANUAL_STATE_DEFAULT:
+            entry["manual_state"] = s.manual_state
+        if s.recommended_topics:
+            entry["recommended_topics"] = s.recommended_topics
+        if s.recommend_reason:
+            entry["recommend_reason"] = s.recommend_reason
+        for key in (
+            "first_verified_at", "last_verified_at", "last_success_at",
+            "last_failure_at",
+        ):
+            value = getattr(s, key)
+            if value:
+                entry[key] = value
+        if s.success_count:
+            entry["success_count"] = s.success_count
+        if s.failure_count:
+            entry["failure_count"] = s.failure_count
+        if s.consecutive_failures:
+            entry["consecutive_failures"] = s.consecutive_failures
+        if s.success_rate is not None:
+            entry["success_rate"] = s.success_rate
+        if s.health_status != HEALTH_UNKNOWN:
+            entry["health_status"] = s.health_status
+        if s.last_error:
+            entry["last_error"] = s.last_error
         data["sources"].append(entry)
     return data
 

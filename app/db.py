@@ -54,6 +54,50 @@ CREATE TABLE IF NOT EXISTS runs (
     stats_json TEXT,
     status TEXT NOT NULL DEFAULT 'running'
 );
+CREATE TABLE IF NOT EXISTS evolution_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    mode TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    stage TEXT NOT NULL DEFAULT 'pending',
+    current INTEGER NOT NULL DEFAULT 0,
+    total INTEGER NOT NULL DEFAULT 0,
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    score_version TEXT NOT NULL DEFAULT '1',
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    error TEXT,
+    request_json TEXT NOT NULL DEFAULT '{}',
+    scores_json TEXT NOT NULL DEFAULT '{}',
+    selection_json TEXT NOT NULL DEFAULT '[]',
+    sources_json TEXT NOT NULL DEFAULT '{}',
+    articles_json TEXT NOT NULL DEFAULT '[]',
+    styles_json TEXT NOT NULL DEFAULT '{}',
+    stats_json TEXT NOT NULL DEFAULT '{}',
+    logs_json TEXT NOT NULL DEFAULT '[]'
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_evolution_runs_one_running
+    ON evolution_runs((1)) WHERE status='running';
+CREATE TABLE IF NOT EXISTS evolution_task_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    trigger TEXT NOT NULL,
+    cycle_key TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    stage TEXT NOT NULL DEFAULT 'pending',
+    current INTEGER NOT NULL DEFAULT 0,
+    total INTEGER NOT NULL DEFAULT 0,
+    lease_token TEXT,
+    started_at TEXT,
+    finished_at TEXT,
+    error TEXT,
+    request_json TEXT NOT NULL DEFAULT '{}',
+    result_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(kind, cycle_key)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_evolution_tasks_one_running
+    ON evolution_task_runs((1)) WHERE status='running';
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT
@@ -68,6 +112,248 @@ CREATE TABLE IF NOT EXISTS operations (
     logs TEXT DEFAULT '[]',
     error TEXT,
     stats_json TEXT DEFAULT '{}'
+);
+CREATE TABLE IF NOT EXISTS published_contents (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id TEXT NOT NULL,
+    msgid TEXT,
+    msg_data_id TEXT,
+    article_index INTEGER,
+    article_id TEXT,
+    content_url TEXT,
+    title TEXT NOT NULL,
+    ref_date TEXT,
+    linked_draft_id INTEGER,
+    published_title_hash TEXT,
+    published_body_hash TEXT,
+    source TEXT NOT NULL,
+    draft_media_id TEXT,
+    publish_id TEXT,
+    publish_status TEXT NOT NULL DEFAULT 'unknown',
+    publish_error TEXT,
+    published_at TEXT,
+    publish_finished_at TEXT,
+    publish_detail_json TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(account_id, msgid),
+    UNIQUE(account_id, content_url)
+);
+CREATE TABLE IF NOT EXISTS published_content_draft_candidates (
+    published_content_id INTEGER NOT NULL,
+    draft_id INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(published_content_id, draft_id),
+    FOREIGN KEY(published_content_id)
+      REFERENCES published_contents(id) ON DELETE CASCADE,
+    FOREIGN KEY(draft_id) REFERENCES drafts(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS draft_evolution (
+    draft_id INTEGER PRIMARY KEY,
+    evolution_run_id INTEGER NOT NULL,
+    topic_id TEXT NOT NULL,
+    topic_score_id INTEGER,
+    style_profile_id TEXT,
+    source_article_ids_json TEXT NOT NULL DEFAULT '[]',
+    selection_reason TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(draft_id) REFERENCES drafts(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_draft_evolution_run
+    ON draft_evolution(evolution_run_id, topic_id);
+CREATE TABLE IF NOT EXISTS content_topics (
+    topic_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    level TEXT NOT NULL DEFAULT 'subtopic',
+    parent_topic_id TEXT,
+    active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(parent_topic_id) REFERENCES content_topics(topic_id)
+);
+CREATE TABLE IF NOT EXISTS content_topic_aliases (
+    alias_key TEXT PRIMARY KEY,
+    alias TEXT NOT NULL,
+    topic_id TEXT NOT NULL,
+    FOREIGN KEY(topic_id) REFERENCES content_topics(topic_id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS content_topic_candidates (
+    candidate_key TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    analysis_id INTEGER,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(analysis_id) REFERENCES content_analyses(id) ON DELETE SET NULL
+);
+CREATE TABLE IF NOT EXISTS content_analyses (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    published_content_id INTEGER NOT NULL,
+    body_hash TEXT NOT NULL,
+    analysis_version INTEGER NOT NULL,
+    topic_id TEXT,
+    main_topic_id TEXT,
+    candidate_key TEXT,
+    direction TEXT NOT NULL DEFAULT '',
+    content_format TEXT NOT NULL DEFAULT '',
+    audience TEXT NOT NULL DEFAULT '',
+    writing_features_json TEXT NOT NULL DEFAULT '{}',
+    risk_flags_json TEXT NOT NULL DEFAULT '[]',
+    model TEXT NOT NULL DEFAULT '',
+    input_source TEXT NOT NULL,
+    analysis_json TEXT NOT NULL,
+    is_current INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(published_content_id)
+      REFERENCES published_contents(id) ON DELETE CASCADE,
+    FOREIGN KEY(topic_id) REFERENCES content_topics(topic_id),
+    FOREIGN KEY(main_topic_id) REFERENCES content_topics(topic_id),
+    FOREIGN KEY(candidate_key) REFERENCES content_topic_candidates(candidate_key)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_content_analyses_one_current
+    ON content_analyses(published_content_id) WHERE is_current=1;
+CREATE INDEX IF NOT EXISTS idx_content_analyses_topic
+    ON content_analyses(topic_id, published_content_id);
+CREATE TABLE IF NOT EXISTS topic_scores (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id TEXT NOT NULL,
+    topic_id TEXT NOT NULL,
+    main_topic_id TEXT,
+    topic_name TEXT NOT NULL,
+    age_bucket INTEGER NOT NULL,
+    content_format TEXT NOT NULL,
+    window_start TEXT NOT NULL,
+    window_end TEXT NOT NULL,
+    sample_count INTEGER NOT NULL,
+    score REAL NOT NULL,
+    read_index REAL NOT NULL,
+    comment_index REAL NOT NULL,
+    share_index REAL,
+    finish_rate REAL,
+    confidence REAL NOT NULL,
+    status TEXT NOT NULL,
+    score_version TEXT NOT NULL,
+    weights_json TEXT NOT NULL,
+    explanation_json TEXT NOT NULL,
+    input_hash TEXT NOT NULL,
+    computed_at TEXT NOT NULL,
+    FOREIGN KEY(topic_id) REFERENCES content_topics(topic_id),
+    FOREIGN KEY(main_topic_id) REFERENCES content_topics(topic_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_topic_scores_identity
+    ON topic_scores(account_id, topic_id, age_bucket, content_format,
+                    window_start, window_end, score_version);
+CREATE INDEX IF NOT EXISTS idx_topic_scores_ranking
+    ON topic_scores(account_id, score_version, score DESC, confidence DESC);
+CREATE TABLE IF NOT EXISTS topic_style_profiles (
+    id TEXT PRIMARY KEY,
+    topic_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'shadow',
+    scope_json TEXT NOT NULL DEFAULT '{}',
+    style_json TEXT NOT NULL,
+    sample_article_ids_json TEXT NOT NULL DEFAULT '[]',
+    sample_scores_json TEXT NOT NULL DEFAULT '[]',
+    sample_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    activated_at TEXT,
+    FOREIGN KEY(topic_id) REFERENCES content_topics(topic_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_topic_style_version
+    ON topic_style_profiles(topic_id, version);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_topic_style_one_active
+    ON topic_style_profiles(topic_id) WHERE status='active';
+CREATE INDEX IF NOT EXISTS idx_topic_style_status
+    ON topic_style_profiles(topic_id, status, version DESC);
+CREATE TABLE IF NOT EXISTS evolution_style_comparisons (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    evolution_run_id INTEGER NOT NULL,
+    article_id INTEGER NOT NULL,
+    draft_id INTEGER,
+    topic_id TEXT NOT NULL,
+    topic_score_id INTEGER,
+    baseline_style_profile_id TEXT,
+    baseline_style_json TEXT NOT NULL,
+    shadow_style_profile_id TEXT NOT NULL,
+    shadow_style_json TEXT NOT NULL,
+    baseline_output_json TEXT NOT NULL DEFAULT '{}',
+    shadow_output_json TEXT NOT NULL DEFAULT '{}',
+    baseline_quality_score REAL,
+    shadow_quality_score REAL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    winner TEXT,
+    baseline_error TEXT,
+    shadow_error TEXT,
+    created_at TEXT NOT NULL,
+    finished_at TEXT,
+    UNIQUE(evolution_run_id, article_id),
+    FOREIGN KEY(evolution_run_id) REFERENCES evolution_runs(id) ON DELETE CASCADE,
+    FOREIGN KEY(article_id) REFERENCES articles(id) ON DELETE CASCADE,
+    FOREIGN KEY(draft_id) REFERENCES drafts(id) ON DELETE SET NULL,
+    FOREIGN KEY(shadow_style_profile_id)
+      REFERENCES topic_style_profiles(id)
+);
+CREATE INDEX IF NOT EXISTS idx_style_comparisons_run
+    ON evolution_style_comparisons(evolution_run_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_style_comparisons_shadow
+    ON evolution_style_comparisons(shadow_style_profile_id, status, created_at);
+CREATE INDEX IF NOT EXISTS idx_style_comparisons_topic
+    ON evolution_style_comparisons(topic_id, id DESC);
+CREATE TABLE IF NOT EXISTS content_metrics_daily (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    published_content_id INTEGER NOT NULL,
+    stat_date TEXT NOT NULL,
+    age_days INTEGER NOT NULL,
+    read_user INTEGER,
+    read_count INTEGER,
+    share_user INTEGER,
+    comment_count INTEGER,
+    collection_user INTEGER,
+    like_user INTEGER,
+    zaikan_user INTEGER,
+    read_finish_rate REAL,
+    read_delivery_rate REAL,
+    read_avg_activetime REAL,
+    read_source_json TEXT,
+    is_delay INTEGER NOT NULL DEFAULT 0,
+    is_anomaly INTEGER NOT NULL DEFAULT 0,
+    anomaly_reason TEXT,
+    anomaly_count INTEGER NOT NULL DEFAULT 0,
+    raw_hash TEXT NOT NULL,
+    source TEXT NOT NULL,
+    import_batch_id INTEGER,
+    fetched_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    UNIQUE(published_content_id, stat_date),
+    FOREIGN KEY(published_content_id)
+      REFERENCES published_contents(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS metric_import_batches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id TEXT NOT NULL,
+    file_hash TEXT NOT NULL,
+    filename TEXT,
+    format TEXT,
+    status TEXT NOT NULL DEFAULT 'running',
+    stats_json TEXT NOT NULL DEFAULT '{}',
+    error TEXT,
+    created_at TEXT NOT NULL,
+    finished_at TEXT,
+    UNIQUE(account_id, file_hash)
+);
+CREATE TABLE IF NOT EXISTS wechat_analytics_state (
+    account_id TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    api_available INTEGER NOT NULL DEFAULT 0,
+    message TEXT NOT NULL DEFAULT '',
+    error_code INTEGER,
+    available_from TEXT,
+    last_attempt_at TEXT,
+    last_success_at TEXT,
+    last_stat_date TEXT,
+    updated_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS series (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -115,6 +401,20 @@ _INDEXES = (
     "CREATE INDEX IF NOT EXISTS idx_articles_topic_recency "
     "ON articles(topic, COALESCE(published_at, fetched_at) DESC)",
     "CREATE INDEX IF NOT EXISTS idx_drafts_article ON drafts(article_id)",
+    "CREATE INDEX IF NOT EXISTS idx_published_contents_account_date "
+    "ON published_contents(account_id, ref_date DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_published_contents_draft "
+    "ON published_contents(linked_draft_id, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_published_contents_publish "
+    "ON published_contents(account_id, publish_id)",
+    "CREATE INDEX IF NOT EXISTS idx_published_contents_draft_media "
+    "ON published_contents(account_id, draft_media_id)",
+    "CREATE INDEX IF NOT EXISTS idx_content_metrics_content_date "
+    "ON content_metrics_daily(published_content_id, stat_date)",
+    "CREATE INDEX IF NOT EXISTS idx_content_metrics_date "
+    "ON content_metrics_daily(stat_date)",
+    "CREATE INDEX IF NOT EXISTS idx_metric_imports_account "
+    "ON metric_import_batches(account_id, created_at DESC)",
 )
 
 
@@ -127,6 +427,22 @@ def connect(db_path: Path | str) -> sqlite3.Connection:
 
 def init_db(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
+    publication_columns = {
+        "draft_media_id": "TEXT",
+        "publish_id": "TEXT",
+        "publish_status": "TEXT NOT NULL DEFAULT 'unknown'",
+        "publish_error": "TEXT",
+        "published_at": "TEXT",
+        "publish_finished_at": "TEXT",
+        "publish_detail_json": "TEXT",
+        "imported_body_md": "TEXT",
+    }
+    for column, definition in publication_columns.items():
+        try:
+            conn.execute(
+                f"ALTER TABLE published_contents ADD COLUMN {column} {definition}")
+        except sqlite3.OperationalError:
+            pass
     # Migrate: add title_cn column if missing
     try:
         conn.execute("ALTER TABLE drafts ADD COLUMN title_cn TEXT")

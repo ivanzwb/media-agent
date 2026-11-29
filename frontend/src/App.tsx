@@ -5,6 +5,7 @@ import Sources from "./pages/Sources";
 import Drafts from "./pages/Drafts";
 import Archive from "./pages/Archive";
 import Settings from "./pages/Settings";
+import Evolution from "./pages/Evolution";
 import DraftEdit from "./pages/DraftEdit";
 import SearchCreate from "./pages/SearchCreate";
 import SeriesCreate from "./pages/SeriesCreate";
@@ -24,6 +25,7 @@ export default function App() {
         <Route path="/series" element={<SeriesLibrary />} />
         <Route path="/sources" element={<Sources />} />
         <Route path="/settings" element={<Settings />} />
+        <Route path="/evolution" element={<Evolution />} />
         <Route path="*" element={<Placeholder title="未找到页面" />} />
       </Route>
     </Routes>

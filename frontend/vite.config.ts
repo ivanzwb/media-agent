@@ -12,6 +12,7 @@ const SPA_PAGE_RE = [
   /^\/archive(\?.*)?$/,
   /^\/archive\/\d+\/view(\?.*)?$/,
   /^\/settings(\?.*)?$/,
+  /^\/evolution(\?.*)?$/,
 ];
 
 function pageBypass(req: any): string | undefined {
@@ -29,7 +30,7 @@ for (const p of ["/api", "/run", "/clear", "/export", "/import",
 }
 // Prefixes shared between SPA pages and backend actions: proxy, but bypass
 // the SPA page GETs so client-side routing works in dev.
-for (const p of ["/sources", "/drafts", "/archive", "/settings"]) {
+for (const p of ["/sources", "/drafts", "/archive", "/settings", "/evolution"]) {
   proxy[p] = { target: BACKEND, changeOrigin: true, bypass: pageBypass };
 }
 

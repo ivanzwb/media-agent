@@ -198,6 +198,13 @@ def test_parse_feed_enrich_disabled():
         assert "summary" in articles[0].content_md.lower()
 
 
+def test_fetch_feed_can_disable_body_enrichment():
+    with patch("app.sources.rss._fetch_url", return_value="<rss/>"), \
+            patch("app.sources.rss.parse_feed", return_value=[]) as parse:
+        fetch_feed("https://example.com/feed", "Test", enrich=False)
+    assert parse.call_args.kwargs["enrich"] is False
+
+
 # ── UA header ─────────────────────────────────────────────────────────────
 
 

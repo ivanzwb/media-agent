@@ -6,6 +6,8 @@ Covers the 图文 publish flow plus permanent-material upload for 视频:
   - material/add_material   -> permanent media_id (image cover / video)
   - draft/add               -> draft media_id
   - freepublish/submit/get  -> publish + status
+  - datacube article totals -> daily performance snapshots
+  - comment/list            -> article comments
 
 WeChat returns ``{"errcode": N, "errmsg": "..."}`` on failure (errcode 0 or
 absent == success). Any non-zero errcode raises :class:`WeChatError`.
@@ -16,6 +18,7 @@ import json
 import logging
 import mimetypes
 import time
+from datetime import date
 from pathlib import Path
 
 import httpx
@@ -23,6 +26,7 @@ import httpx
 logger = logging.getLogger(__name__)
 
 _API = "https://api.weixin.qq.com/cgi-bin"
+_DATACUBE_API = "https://api.weixin.qq.com/datacube"
 
 
 class WeChatError(Exception):
@@ -76,6 +80,51 @@ class WeChatClient:
                           content=body,
                           headers={"Content-Type": "application/json"},
                           timeout=self.timeout)
+        resp.raise_for_status()
+        return self._check(resp.json())
+
+    def _post_datacube(self, path: str, stat_date: date | str) -> dict:
+        value = stat_date.isoformat() if isinstance(stat_date, date) else str(stat_date)
+        body = json.dumps(
+            {"begin_date": value, "end_date": value},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        resp = httpx.post(
+            f"{_DATACUBE_API}/{path}",
+            params={"access_token": self.access_token()},
+            content=body,
+            headers={"Content-Type": "application/json"},
+            timeout=self.timeout,
+        )
+        resp.raise_for_status()
+        return self._check(resp.json())
+
+    def get_article_total_detail(self, stat_date: date | str) -> dict:
+        return self._post_datacube("getarticletotaldetail", stat_date)
+
+    def get_article_read(self, stat_date: date | str) -> dict:
+        return self._post_datacube("getarticleread", stat_date)
+
+    def get_article_share(self, stat_date: date | str) -> dict:
+        return self._post_datacube("getarticleshare", stat_date)
+
+    def list_comments(self, msg_data_id: str, index: int,
+                      begin: int, count: int) -> dict:
+        if count < 1 or count > 50:
+            raise ValueError("评论查询 count 必须在 1 到 50 之间")
+        if begin < 0:
+            raise ValueError("评论查询 begin 不能小于 0")
+        resp = httpx.get(
+            f"{_API}/comment/list",
+            params={
+                "access_token": self.access_token(),
+                "msg_data_id": msg_data_id,
+                "index": index,
+                "begin": begin,
+                "count": count,
+            },
+            timeout=self.timeout,
+        )
         resp.raise_for_status()
         return self._check(resp.json())
 

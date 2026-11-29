@@ -12,21 +12,33 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
 
-from fastapi import FastAPI, Form, Query, Request, UploadFile, File
+from fastapi import FastAPI, Body, Form, Query, Request, UploadFile, File
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 
 from app.config import Config
 from app.db import connect, init_db
+from app.evolution import analytics as evolution_analytics
+from app.evolution import runner as evolution_runner
+from app.evolution import scoring as evolution_scoring
+from app.evolution import settings as evolution_settings
+from app.evolution import stages as evolution_stages
+from app.evolution.publications import (
+    publication_status_dict, save_wechat_publication)
+from app.evolution.service import (
+    EvolutionStageSkipped, EvolutionTaskBusy, EvolutionTaskComplete,
+    EvolutionTaskDependency, EvolutionTaskService,
+)
 from app.discovery import discover_from_url, discover_from_keyword
 from app.feeds import (
     check_url_connectivity, load_feeds, save_feeds, update_feeds,
     SourceConfig, Topic, FeedsConfig,
+    MANUAL_STATE_DISABLED, MANUAL_STATE_EDITED, MANUAL_STATE_ENABLED,
 )
 from app.images.base import get_image_provider
 from app.llm.base import get_provider, get_rewrite_provider, Message, LLMProvider
@@ -69,7 +81,7 @@ from app.tts.base import get_tts_provider
 from app.tts.voices import (
     list_voices, add_voice, delete_voice, sample_path as voice_sample_path,
     reference_wav as voice_reference_wav)
-from app.scheduler import start_if_enabled
+from app.scheduler import make_evolution_scheduler, start_if_enabled
 from app.store import Store
 from app.licensing import LicenseManager
 from app.licensing import features as LF, gates as LG
@@ -247,6 +259,11 @@ def create_app(config: Config | None = None,
         recovered = recover_stale_ops(conn)
         if recovered:
             logger.info("Startup recovery: marked %d stale operation(s) as failed", recovered)
+        recovered_store = Store(conn, config)
+        if recovered_store.recover_interrupted_evolution_runs():
+            logger.info("Startup recovery: interrupted active evolution run(s)")
+        if recovered_store.recover_interrupted_evolution_tasks():
+            logger.info("Startup recovery: interrupted active evolution task(s)")
         conn.close()
 
         # 定时调度 is a Pro feature — only start the scheduler when licensed.
@@ -254,10 +271,14 @@ def create_app(config: Config | None = None,
             app.state.scheduler = start_if_enabled(get_store(), _scheduled_run)
         else:
             app.state.scheduler = None
+        _reload_evolution_scheduler()
         yield
         sched = getattr(app.state, "scheduler", None)
         if sched is not None and sched.running:
             sched.shutdown(wait=False)
+        evolution_sched = getattr(app.state, "evolution_scheduler", None)
+        if evolution_sched is not None and evolution_sched.running:
+            evolution_sched.shutdown(wait=False)
 
     app = FastAPI(title="Media Agent", lifespan=lifespan)
     app.state.license = license_mgr          # same object the routes gate on
@@ -358,6 +379,7 @@ def create_app(config: Config | None = None,
     # for the same LLM quota and outbound bandwidth, and a series run lasts
     # long enough that stacking a second heavy job on top is never intended.
     search_create_lock = threading.Lock()
+    heavy_job_lock = threading.Lock()
     search_create_state = {
         "running": False, "status": "idle", "stage": None,
         "detail": None, "current": 0, "total": 0, "stats": {},
@@ -372,13 +394,21 @@ def create_app(config: Config | None = None,
         "started_at": None, "finished_at": None, "cancel_requested": False,
         "request": {},
     }
+    evolution_state = {"running": False, "task_id": None, "kind": None}
+    evolution_scheduler_lock = threading.Lock()
+    evolution_service: EvolutionTaskService | None = None
 
     def _heavy_job_busy() -> str | None:
-        """Name of the running heavy job, if any. Call under the lock."""
+        """Name of the running heavy job, if any. Call under the shared lock."""
+        with run_lock:
+            if run_state["running"]:
+                return "抓取流水线"
         if search_create_state["running"]:
             return "搜索创作"
         if series_state["running"]:
             return "系列创作"
+        if evolution_state["running"]:
+            return "自我进化"
         return None
     _SOURCE_PROG_RE = re.compile(r"抓取来源 \[(\d+)/(\d+)\]")
 
@@ -464,29 +494,34 @@ def create_app(config: Config | None = None,
     def _scheduled_run():
         """Scheduler callback — mirrors trigger_run so scheduled runs
         show real-time progress and disable the Run Now button."""
-        with run_lock:
-            if run_state["running"]:
-                return  # already running, skip this cycle
-            run_state.update(running=True, error=None, stats={}, logs=[],
-                             started_at=datetime.now().isoformat(timespec="seconds"),
-                             finished_at=None, paused=False,
-                             stop_requested=False, stopped=False)
+        if not heavy_job_lock.acquire(blocking=False):
+            return
         try:
-            _log("开始定时运行流水线")
-            stats = run_now(progress=_pausable_log)
             with run_lock:
-                if stats:
-                    run_state["stats"] = dict(stats)
-            _log("定时运行成功结束", run_state["stats"])
-        except Exception as e:  # noqa: BLE001 - surface to UI log
-            with run_lock:
-                run_state["error"] = str(e)
-            _log(f"定时运行出错：{e}")
+                if run_state["running"]:
+                    return  # already running, skip this cycle
+                run_state.update(running=True, error=None, stats={}, logs=[],
+                                 started_at=datetime.now().isoformat(timespec="seconds"),
+                                 finished_at=None, paused=False,
+                                 stop_requested=False, stopped=False)
+            try:
+                _log("开始定时运行流水线")
+                stats = run_now(progress=_pausable_log)
+                with run_lock:
+                    if stats:
+                        run_state["stats"] = dict(stats)
+                _log("定时运行成功结束", run_state["stats"])
+            except Exception as e:  # noqa: BLE001 - surface to UI log
+                with run_lock:
+                    run_state["error"] = str(e)
+                _log(f"定时运行出错：{e}")
+            finally:
+                with run_lock:
+                    run_state["running"] = False
+                    run_state["finished_at"] = datetime.now().isoformat(
+                        timespec="seconds")
         finally:
-            with run_lock:
-                run_state["running"] = False
-                run_state["finished_at"] = datetime.now().isoformat(
-                    timespec="seconds")
+            heavy_job_lock.release()
 
     @app.get("/", response_class=HTMLResponse)
     def dashboard():
@@ -698,9 +733,10 @@ def create_app(config: Config | None = None,
 
         def worker():
             op_key = f"rewrite-{article_id}"
-            op_conn = _db_conn()
-            ops.begin(op_key, "rewrite", article_id, op_conn)
+            op_conn = None
             try:
+                op_conn = _db_conn()
+                ops.begin(op_key, "rewrite", article_id, op_conn)
                 _rewrite_log(article_id, "构建 LLM provider…",
                              op_key=op_key, op_conn=op_conn)
                 ws = get_store()
@@ -766,12 +802,24 @@ def create_app(config: Config | None = None,
                              op_key=op_key, op_conn=op_conn)
                 ops.done(op_key, {"draft_id": saved.id}, op_conn)
             except Exception as e:  # noqa: BLE001
-                _rewrite_log(article_id, f"出错：{e}",
-                             op_key=op_key, op_conn=op_conn)
+                try:
+                    _rewrite_log(article_id, f"出错：{e}",
+                                 op_key=op_key, op_conn=op_conn)
+                except Exception:  # noqa: BLE001 - never mask the worker error
+                    pass
                 with rewrite_locks[article_id]:
                     st["error"] = str(e)
-                ops.error(op_key, str(e), op_conn)
+                if op_conn is not None:
+                    try:
+                        ops.error(op_key, str(e), op_conn)
+                    except Exception:  # noqa: BLE001
+                        pass
             finally:
+                if op_conn is not None:
+                    try:
+                        op_conn.close()
+                    except Exception:  # noqa: BLE001
+                        pass
                 with rewrite_locks[article_id]:
                     st["running"] = False
                     st["done"] = True
@@ -1180,6 +1228,9 @@ def create_app(config: Config | None = None,
             "sources": body.get("sources", []) or [],
             "citations": body.get("citations", []) or [],
             "search_meta": body.get("search_meta", {}) or {},
+            "evolution": (
+                store.get_draft_evolution(draft_id)
+                or body.get("evolution") or {}),
             "series": series_nav,
             "article_id": row["article_id"],
             "article_published_at": article["published_at"] if article else None,
@@ -1803,6 +1854,16 @@ def create_app(config: Config | None = None,
         "promotion_footer", "seo_tags_enabled",
         "wechat_open_comment", "wechat_fans_only_comment",
         "schedule_cron", "schedule_enabled",
+        "evolution_enabled", "evolution_metrics_enabled",
+        "evolution_account_id", "evolution_metrics_cron",
+        "evolution_analysis_cron", "evolution_evolution_cron",
+        "evolution_stat_window_days", "evolution_max_articles",
+        "evolution_max_sources", "evolution_max_per_source",
+        "evolution_lookback_days", "evolution_fallback_days",
+        "evolution_max_high_topics", "evolution_max_explore_topics",
+        "evolution_explore_articles", "evolution_auto_discover_sources",
+        "auto_activate_style", "evolution_shadow_days",
+        "evolution_comment_retention_days",
     ]
 
     def _source_to_dict(s: SourceConfig) -> dict:
@@ -1849,6 +1910,28 @@ def create_app(config: Config | None = None,
             return RedirectResponse(url="/settings?import_error=1",
                                     status_code=303)
 
+        imported_settings = payload.get("settings", {})
+        if imported_settings is None:
+            imported_settings = {}
+        if not isinstance(imported_settings, dict):
+            return RedirectResponse(url="/settings?import_error=2",
+                                    status_code=303)
+        store = get_store()
+        try:
+            if any(evolution_settings.setting_key(name) in imported_settings
+                   for name in evolution_settings.EvolutionSettings().as_dict()):
+                values = evolution_settings.from_store(store).as_dict()
+                for name in values:
+                    key = evolution_settings.setting_key(name)
+                    if key in imported_settings:
+                        values[name] = imported_settings[key]
+                evolution_settings.from_mapping(values).validate()
+        except (TypeError, ValueError):
+            return RedirectResponse(url="/settings?import_error=2",
+                                    status_code=303)
+        finally:
+            store.conn.close()
+
         fd = payload.get("feeds") or {}
         topics = [Topic(name=t.get("name", ""), keywords=t.get("keywords", []))
                   for t in fd.get("topics", []) if t.get("name")]
@@ -1866,10 +1949,14 @@ def create_app(config: Config | None = None,
             save_feeds(FeedsConfig(topics=topics, sources=sources), feeds_path)
 
         store = get_store()
-        for k, v in (payload.get("settings") or {}).items():
-            if k.endswith("_api_key") or v is None:  # never import secrets
-                continue
-            store.set_setting(k, str(v))
+        try:
+            for k, v in imported_settings.items():
+                if k.endswith("_api_key") or v is None:  # never import secrets
+                    continue
+                store.set_setting(k, str(v))
+        finally:
+            store.conn.close()
+        _reload_evolution_scheduler()
         return RedirectResponse(url="/settings?imported=1", status_code=303)
 
     @app.get("/sources", response_class=HTMLResponse)
@@ -1891,7 +1978,20 @@ def create_app(config: Config | None = None,
                 "include_pattern": s.include_pattern,
                 "exclude_pattern": s.exclude_pattern,
                 "max_pages": s.max_pages, "render_js": s.render_js,
-                "enabled": s.enabled,
+                "enabled": s.enabled, "origin": s.origin,
+                "manual_state": s.manual_state,
+                "recommended_topics": s.recommended_topics,
+                "recommend_reason": s.recommend_reason,
+                "first_verified_at": s.first_verified_at,
+                "last_verified_at": s.last_verified_at,
+                "last_success_at": s.last_success_at,
+                "last_failure_at": s.last_failure_at,
+                "success_count": s.success_count,
+                "failure_count": s.failure_count,
+                "consecutive_failures": s.consecutive_failures,
+                "success_rate": s.success_rate,
+                "health_status": s.health_status,
+                "last_error": s.last_error,
             } for s in cfg.sources],
         }
 
@@ -1980,6 +2080,185 @@ def create_app(config: Config | None = None,
             cli_tool=rc.cli_tool, timeout=rc.cli_timeout,
             llm_timeout=rc.llm_timeout,
             priority=rc.rewrite_priority)
+
+    def _sync_evolution_task(store, task, progress):
+        settings = evolution_settings.from_store(store)
+        run_config = _current_config(store)
+        stat_date = task["request"].get("stat_date")
+        target = (evolution_analytics.normalise_date(stat_date, "统计日期")
+                  if stat_date else date.today() - timedelta(days=1))
+        if target < evolution_analytics.WECHAT_METRICS_AVAILABLE_FROM:
+            raise ValueError("微信官方文章统计从 2025-11-01 开始提供")
+        if target > date.today():
+            raise ValueError("统计日期不能晚于今天")
+        from app.wechat import get_wechat_client
+        client = get_wechat_client(run_config)
+        return evolution_stages.sync_metrics_stage(
+            store, client,
+            account_id=str(task["request"].get("account_id")
+                           or settings.account_id),
+            stat_date=target, progress=progress)
+
+    def _analyze_evolution_task(store, task, progress):
+        settings = evolution_settings.from_store(store)
+        run_config = _current_config(store)
+        provider = _resolve_provider(run_config)
+        feeds_cfg = load_feeds(feeds_path) if feeds_path.exists() \
+            else FeedsConfig(topics=[], sources=[])
+        return evolution_stages.analyze_and_score_stage(
+            store, provider, account_id=settings.account_id,
+            settings=settings, feeds_config=feeds_cfg,
+            proxy=run_config.fetch_proxy, model_name=run_config.llm_model or "",
+            progress=progress)
+
+    def _evolve_task(store, task, progress):
+        settings = evolution_settings.from_store(store)
+        mode = str(task["request"].get("mode") or "execute")
+        options = settings.run_options(
+            mode=mode,
+            account_id=str(task["request"].get("account_id") or ""))
+        options.validate()
+        run_config = _current_config(store)
+        provider = _resolve_provider(run_config)
+        feeds_cfg = load_feeds(feeds_path) if feeds_path.exists() \
+            else FeedsConfig(topics=[], sources=[])
+        fallback_style = rewrite_styles.resolve_style(
+            run_config.rewrite_style, store)
+
+        def rewrite_gate() -> bool:
+            if not LG.rewrite_allowed(license_mgr, store):
+                return False
+            LG.consume_rewrite(license_mgr, store)
+            return True
+
+        def runner_progress(payload):
+            progress(
+                str(payload.get("stage") or "running"),
+                int(payload.get("current") or 0),
+                int(payload.get("total") or 0))
+
+        run = evolution_runner.run_evolution(
+            store, provider, feeds_path=feeds_path, options=options,
+            fallback_style=fallback_style, progress=runner_progress,
+            rewrite_gate=rewrite_gate)
+        task_status = {
+            "completed": "completed", "cancelled": "cancelled",
+            "failed": "failed", "interrupted": "interrupted",
+        }.get(run["status"], "failed")
+        return {
+            **run,
+            "_task_status": task_status,
+            "_error": run.get("error"),
+            "run_id": run["id"],
+            "mode": run["mode"],
+            "status": run["status"],
+            "stats": run.get("stats", {}),
+        }
+
+    def _execute_evolution_stage(kind, store, task, progress):
+        evolution_state.update(
+            running=True, task_id=int(task["id"]), kind=kind)
+        try:
+            if kind == "sync":
+                return _sync_evolution_task(store, task, progress)
+            if kind == "analyze":
+                return _analyze_evolution_task(store, task, progress)
+            return _evolve_task(store, task, progress)
+        finally:
+            evolution_state.update(running=False, task_id=None, kind=None)
+
+    def _sync_task_handler(store, task, progress):
+        return _execute_evolution_stage("sync", store, task, progress)
+
+    def _analyze_task_handler(store, task, progress):
+        return _execute_evolution_stage("analyze", store, task, progress)
+
+    def _evolve_task_handler(store, task, progress):
+        return _execute_evolution_stage("evolve", store, task, progress)
+
+    evolution_service = EvolutionTaskService(
+        get_store,
+        {
+            "sync": _sync_task_handler,
+            "analyze": _analyze_task_handler,
+            "evolve": _evolve_task_handler,
+        },
+        heavy_job_lock,
+    )
+
+    def _scheduled_evolution_task(kind: str) -> None:
+        store = get_store()
+        try:
+            settings = evolution_settings.from_store(store)
+            if not settings.enabled or not settings.metrics_enabled and kind == "sync":
+                return
+            if not license_mgr.has_feature(LF.EVOLUTION) \
+                    or not license_mgr.has_feature(LF.SCHEDULE):
+                return
+            request = {"mode": "execute"} if kind == "evolve" else {}
+            if kind == "sync":
+                request["stat_date"] = (
+                    date.today() - timedelta(days=1)).isoformat()
+            evolution_service.trigger(
+                kind, source="scheduled", cycle_key=date.today().isoformat(),
+                request=request, background=False)
+        except (EvolutionTaskComplete, EvolutionTaskDependency,
+                EvolutionTaskBusy):
+            pass
+        except Exception:
+            logger.exception("定时进化任务失败：kind=%s", kind)
+        finally:
+            store.conn.close()
+
+    def _reload_evolution_scheduler() -> None:
+        with evolution_scheduler_lock:
+            previous = getattr(app.state, "evolution_scheduler", None)
+            if previous is not None and previous.running:
+                previous.shutdown(wait=False)
+            app.state.evolution_scheduler = None
+            store = get_store()
+            try:
+                settings = evolution_settings.from_store(store)
+            finally:
+                store.conn.close()
+            enabled = settings.enabled \
+                and license_mgr.has_feature(LF.EVOLUTION) \
+                and license_mgr.has_feature(LF.SCHEDULE)
+            if not enabled:
+                return
+            scheduler = make_evolution_scheduler(
+                {kind: (lambda kind=kind: _scheduled_evolution_task(kind))
+                 for kind in ("sync", "analyze", "evolve")},
+                settings, enabled=True,
+            )
+            scheduler.start()
+            app.state.evolution_scheduler = scheduler
+
+    def _evolution_scheduler_status(store) -> dict:
+        settings = evolution_settings.from_store(store)
+        scheduler = getattr(app.state, "evolution_scheduler", None)
+        licensed = license_mgr.has_feature(LF.EVOLUTION) \
+            and license_mgr.has_feature(LF.SCHEDULE)
+        jobs = []
+        for kind, cron in (
+                ("sync", settings.metrics_cron),
+                ("analyze", settings.analysis_cron),
+                ("evolve", settings.evolution_cron)):
+            job = scheduler.get_job(f"evolution-{kind}") \
+                if scheduler is not None else None
+            next_run = getattr(job, "next_run_time", None) if job else None
+            jobs.append({
+                "kind": kind,
+                "cron": cron,
+                "next_run_at": next_run.isoformat() if next_run else None,
+                "last": store.get_latest_evolution_task(kind),
+            })
+        return {
+            "enabled": settings.enabled,
+            "running": bool(scheduler is not None and scheduler.running),
+            "licensed": licensed,
+            "jobs": jobs,
+        }
 
     def _build_tts(rc, tts_provider=None, tts_voice=None):
         provider = tts_provider if tts_provider is not None else rc.tts_provider
@@ -2151,6 +2430,7 @@ def create_app(config: Config | None = None,
                     s.exclude_pattern = exclude_pattern.strip() or None
                     s.max_pages = _to_int(max_pages, 1)
                     s.render_js = render_js in ("1", "on", "true")
+                    s.manual_state = MANUAL_STATE_EDITED
                     break
         update_feeds(feeds_path, _do_edit)
         return RedirectResponse(url="/sources", status_code=303)
@@ -2202,6 +2482,9 @@ def create_app(config: Config | None = None,
             for s in cfg.sources:
                 if s.url == _url:
                     s.enabled = not s.enabled
+                    s.manual_state = (
+                        MANUAL_STATE_ENABLED if s.enabled
+                        else MANUAL_STATE_DISABLED)
                     break
         update_feeds(feeds_path, _do_toggle)
         return RedirectResponse(url="/sources", status_code=303)
@@ -2220,6 +2503,9 @@ def create_app(config: Config | None = None,
             for s in cfg.sources:
                 if s.url in url_set and s.enabled != enabled:
                     s.enabled = enabled
+                    s.manual_state = (
+                        MANUAL_STATE_ENABLED if enabled
+                        else MANUAL_STATE_DISABLED)
                     updated += 1
         update_feeds(feeds_path, _do_toggle)
         return {"updated": updated}
@@ -2821,21 +3107,33 @@ def create_app(config: Config | None = None,
             return JSONResponse(
                 {"ok": False, "error": str(exc)}, status_code=400)
 
-        with search_create_lock:
-            busy = _heavy_job_busy()
-            if busy:
-                return JSONResponse(
-                    {"ok": False, "error": f"已有{busy}任务正在进行"},
-                    status_code=409)
-            search_create_state.update(
-                running=True, status="running", stage="expand",
-                detail="任务已启动", current=0, total=0, stats={}, logs=[],
-                error=None, draft_id=None, op_id=None,
-                started_at=datetime.now(timezone.utc).isoformat(),
-                finished_at=None, cancel_requested=False,
-                request=request_snapshot)
+        if not heavy_job_lock.acquire(blocking=False):
+            with search_create_lock:
+                busy = _heavy_job_busy()
+            return JSONResponse(
+                {"ok": False,
+                 "error": f"已有{busy or '重型'}任务正在进行"},
+                status_code=409)
+        try:
+            with search_create_lock:
+                busy = _heavy_job_busy()
+                if busy:
+                    heavy_job_lock.release()
+                    return JSONResponse(
+                        {"ok": False, "error": f"已有{busy}任务正在进行"},
+                        status_code=409)
+                search_create_state.update(
+                    running=True, status="running", stage="expand",
+                    detail="任务已启动", current=0, total=0, stats={}, logs=[],
+                    error=None, draft_id=None, op_id=None,
+                    started_at=datetime.now(timezone.utc).isoformat(),
+                    finished_at=None, cancel_requested=False,
+                    request=request_snapshot)
+        except Exception:
+            heavy_job_lock.release()
+            raise
 
-        def worker() -> None:
+        def _worker() -> None:
             op_conn = _db_conn()
             op_id = start_op(op_conn, "search_create", 0)
             with search_create_lock:
@@ -2926,6 +3224,12 @@ def create_app(config: Config | None = None,
                         running=False,
                         finished_at=datetime.now(timezone.utc).isoformat())
                 op_conn.close()
+
+        def worker() -> None:
+            try:
+                _worker()
+            finally:
+                heavy_job_lock.release()
 
         threading.Thread(
             target=worker, daemon=True, name="search-create").start()
@@ -3092,6 +3396,21 @@ def create_app(config: Config | None = None,
             "engines": list(options.engines),
         }
 
+    def _begin_series_job_state(**updates) -> bool:
+        if not heavy_job_lock.acquire(blocking=False):
+            return False
+        try:
+            with search_create_lock:
+                busy = _heavy_job_busy()
+                if busy:
+                    heavy_job_lock.release()
+                    return False
+                series_state.update(**updates)
+        except Exception:
+            heavy_job_lock.release()
+            raise
+        return True
+
     @app.post("/api/series/plan")
     async def api_series_plan(request: Request):
         """Outline only: the run itself waits for the user to approve it."""
@@ -3105,20 +3424,15 @@ def create_app(config: Config | None = None,
             return JSONResponse(
                 {"ok": False, "error": str(exc)}, status_code=400)
 
-        with search_create_lock:
-            busy = _heavy_job_busy()
-            if busy:
-                return JSONResponse(
-                    {"ok": False, "error": f"已有{busy}任务正在进行"},
-                    status_code=409)
-            series_state.update(
+        if not _begin_series_job_state(
                 running=True, status="running", stage="probe",
                 detail="正在生成提纲", current=0, total=options.parts or 0,
-                stats={},
-                logs=[], error=None, series_id=None, op_id=None,
+                stats={}, logs=[], error=None, series_id=None, op_id=None,
                 started_at=datetime.now(timezone.utc).isoformat(),
                 finished_at=None, cancel_requested=False,
-                request=request_snapshot)
+                request=request_snapshot):
+            return JSONResponse(
+                {"ok": False, "error": "已有重型任务正在进行"}, status_code=409)
 
         def run(store, provider, run_config, style, progress, cancelled):
             options.workers = run_config.workers
@@ -3146,20 +3460,15 @@ def create_app(config: Config | None = None,
             return JSONResponse(
                 {"ok": False, "error": str(exc)}, status_code=400)
 
-        with search_create_lock:
-            busy = _heavy_job_busy()
-            if busy:
-                return JSONResponse(
-                    {"ok": False, "error": f"已有{busy}任务正在进行"},
-                    status_code=409)
-            series_state.update(
+        if not _begin_series_job_state(
                 running=True, status="running", stage="probe",
                 detail="任务已启动", current=0, total=options.parts or 0,
-                stats={},
-                logs=[], error=None, series_id=None, op_id=None,
+                stats={}, logs=[], error=None, series_id=None, op_id=None,
                 started_at=datetime.now(timezone.utc).isoformat(),
                 finished_at=None, cancel_requested=False,
-                request=request_snapshot)
+                request=request_snapshot):
+            return JSONResponse(
+                {"ok": False, "error": "已有重型任务正在进行"}, status_code=409)
 
         def run(store, provider, run_config, style, progress, cancelled):
             options.workers = run_config.workers
@@ -3181,7 +3490,7 @@ def create_app(config: Config | None = None,
         Full runs and single-chapter reruns share the state block, so one
         status endpoint and one progress view serve both.
         """
-        def worker() -> None:
+        def _worker() -> None:
             op_conn = _db_conn()
             op_id = start_op(op_conn, op_kind, 0)
             with search_create_lock:
@@ -3268,6 +3577,12 @@ def create_app(config: Config | None = None,
                         running=False,
                         finished_at=datetime.now(timezone.utc).isoformat())
                 op_conn.close()
+
+        def worker() -> None:
+            try:
+                _worker()
+            finally:
+                heavy_job_lock.release()
 
         threading.Thread(
             target=worker, daemon=True,
@@ -3477,13 +3792,7 @@ def create_app(config: Config | None = None,
             return JSONResponse(
                 {"ok": False, "error": "该系列的章节都已写完"}, status_code=409)
 
-        with search_create_lock:
-            busy = _heavy_job_busy()
-            if busy:
-                return JSONResponse(
-                    {"ok": False, "error": f"已有{busy}任务正在进行"},
-                    status_code=409)
-            series_state.update(
+        if not _begin_series_job_state(
                 running=True, status="running", stage="research",
                 detail=f"开始写作，共 {len(pending)} 章待完成",
                 current=0, total=len(chapters), stats={}, logs=[], error=None,
@@ -3496,7 +3805,9 @@ def create_app(config: Config | None = None,
                     "ref_count": row["ref_count"],
                     "style_id": row["style_id"],
                     "engines": json.loads(row["engines"] or "[]"),
-                })
+                }):
+            return JSONResponse(
+                {"ok": False, "error": "已有重型任务正在进行"}, status_code=409)
 
         def run(job_store, provider, run_config, style, progress, cancelled):
             return run_series_chapters(
@@ -3571,13 +3882,7 @@ def create_app(config: Config | None = None,
                 {"ok": False,
                  "error": "该章已有草稿，请在草稿编辑页修改"}, status_code=409)
 
-        with search_create_lock:
-            busy = _heavy_job_busy()
-            if busy:
-                return JSONResponse(
-                    {"ok": False, "error": f"已有{busy}任务正在进行"},
-                    status_code=409)
-            series_state.update(
+        if not _begin_series_job_state(
                 running=True, status="running", stage="research",
                 detail=f"正在重跑第 {chapter['chapter_order']} 章…",
                 current=0, total=row["parts"], stats={}, logs=[], error=None,
@@ -3590,7 +3895,9 @@ def create_app(config: Config | None = None,
                     "style_id": row["style_id"],
                     "chapter_id": chapter_id,
                     "chapter": chapter["title"],
-                })
+                }):
+            return JSONResponse(
+                {"ok": False, "error": "已有重型任务正在进行"}, status_code=409)
 
         def run(job_store, provider, run_config, style, progress, cancelled):
             return retry_chapter(
@@ -3607,46 +3914,62 @@ def create_app(config: Config | None = None,
 
     @app.post("/run")
     def trigger_run():
-        with run_lock:
-            if run_state["running"]:
-                return {"started": False, "running": True,
-                        "message": "已有运行正在进行"}
-            run_state.update(running=True, error=None, stats={}, logs=[],
-                             started_at=datetime.now().isoformat(timespec="seconds"),
-                             finished_at=None, paused=False,
-                             stop_requested=False, stopped=False)
+        if not heavy_job_lock.acquire(blocking=False):
+            return {"started": False, "running": True,
+                    "message": "已有重型任务正在进行"}
+        try:
+            with run_lock:
+                if run_state["running"]:
+                    heavy_job_lock.release()
+                    return {"started": False, "running": True,
+                            "message": "已有运行正在进行"}
+                run_state.update(running=True, error=None, stats={}, logs=[],
+                                 started_at=datetime.now().isoformat(timespec="seconds"),
+                                 finished_at=None, paused=False,
+                                 stop_requested=False, stopped=False)
 
-        def worker():
-            op_key = "run"
-            op_conn = _db_conn()
-            ops.begin(op_key, "run", 0, op_conn)
-            try:
-                _pausable_log("开始运行流水线")
-                stats = run_now(progress=_pausable_log)
-                with run_lock:
-                    if stats:
-                        run_state["stats"] = dict(stats)
-                _pausable_log("运行成功结束", run_state["stats"])
-                ops.done(op_key, stats, op_conn)
-            except SystemExit:
-                with run_lock:
-                    run_state["stopped"] = True
-                    run_state["error"] = "已手动停止"
-                _log("运行已手动停止")
-                ops.error(op_key, "stopped", op_conn)
-            except Exception as e:  # noqa: BLE001 - surface to UI log
-                with run_lock:
-                    run_state["error"] = str(e)
-                _log(f"运行出错：{e}")
-                ops.error(op_key, str(e), op_conn)
-            finally:
-                with run_lock:
-                    run_state["running"] = False
-                    run_state["finished_at"] = datetime.now().isoformat(
-                        timespec="seconds")
+            def worker():
+                op_key = "run"
+                op_conn = None
+                try:
+                    op_conn = _db_conn()
+                    ops.begin(op_key, "run", 0, op_conn)
+                    _pausable_log("开始运行流水线")
+                    stats = run_now(progress=_pausable_log)
+                    with run_lock:
+                        if stats:
+                            run_state["stats"] = dict(stats)
+                    _pausable_log("运行成功结束", run_state["stats"])
+                    ops.done(op_key, stats, op_conn)
+                except SystemExit:
+                    with run_lock:
+                        run_state["stopped"] = True
+                        run_state["error"] = "已手动停止"
+                    _log("运行已手动停止")
+                    if op_conn is not None:
+                        ops.error(op_key, "stopped", op_conn)
+                except Exception as e:  # noqa: BLE001 - surface to UI log
+                    with run_lock:
+                        run_state["error"] = str(e)
+                    _log(f"运行出错：{e}")
+                    if op_conn is not None:
+                        ops.error(op_key, str(e), op_conn)
+                finally:
+                    try:
+                        if op_conn is not None:
+                            op_conn.close()
+                    finally:
+                        with run_lock:
+                            run_state["running"] = False
+                            run_state["finished_at"] = datetime.now().isoformat(
+                                timespec="seconds")
+                        heavy_job_lock.release()
 
-        threading.Thread(target=worker, daemon=True).start()
-        return {"started": True, "running": True}
+            threading.Thread(target=worker, daemon=True).start()
+            return {"started": True, "running": True}
+        except Exception:
+            heavy_job_lock.release()
+            raise
 
     @app.post("/run/pause")
     def run_pause():
@@ -4569,14 +4892,24 @@ def create_app(config: Config | None = None,
                     "ok": True, "running": True, "done": False,
                     "mode": state["mode"], "already_running": True,
                 }, status_code=202)
+            persisted = store.get_latest_wechat_publication(draft_id)
+            if persisted and persisted["publish_status"] == "publishing" \
+                    and not persisted["publish_error"]:
+                return JSONResponse({
+                    "ok": False,
+                    "error": "已有发布任务仍在微信处理中，请勿重复发布。",
+                    "publish_id": persisted["publish_id"],
+                }, status_code=409)
             state.update(running=True, done=False, ok=False, mode=mode,
                          error=None, result=None)
 
         def worker():
             from app.wechat import WeChatError
             from app.wechat.publish import (
-                publish_article, upload_video, wait_for_publish)
+                WeChatPublishError, publish_article, upload_video,
+                wait_for_publish)
             worker_store = get_store()
+            publication_id = None
             try:
                 worker_meta = worker_store.read_draft_body(draft_id)
                 if not worker_meta:
@@ -4600,8 +4933,69 @@ def create_app(config: Config | None = None,
                         if not publish_id:
                             raise RuntimeError(
                                 "微信已接收发布请求，但未返回 publish_id")
-                        result["publish_detail"] = wait_for_publish(
-                            client, str(publish_id), timeout=1800.0)
+                        titles = worker_meta.get("title_candidates") or []
+                        published_title = str(
+                            result.get("title") or worker_meta.get("title_cn")
+                            or (titles[0] if titles else "") or "无标题")
+                        published_body = worker_meta.get("body_md", "")
+                        publication_ids = save_wechat_publication(
+                            worker_store,
+                            account_id=run_config.wechat_appid,
+                            draft_id=draft_id, result=result,
+                            title=published_title, body_md=published_body,
+                            status="publishing")
+                        publication_id = publication_ids[0]
+                        result["published_content_ids"] = publication_ids
+                        try:
+                            detail = wait_for_publish(
+                                client, str(publish_id), timeout=1800.0)
+                        except WeChatPublishError as exc:
+                            publication_ids = save_wechat_publication(
+                                worker_store,
+                                account_id=run_config.wechat_appid,
+                                draft_id=draft_id, result=result,
+                                title=published_title, body_md=published_body,
+                                status="failed", detail=exc.detail,
+                                error=str(exc), placeholder_id=publication_id)
+                            publication_id = publication_ids[0]
+                            result["published_content_ids"] = publication_ids
+                            raise
+                        except Exception as exc:
+                            publication_ids = save_wechat_publication(
+                                worker_store,
+                                account_id=run_config.wechat_appid,
+                                draft_id=draft_id, result=result,
+                                title=published_title, body_md=published_body,
+                                status="publishing", error=str(exc),
+                                placeholder_id=publication_id)
+                            publication_id = publication_ids[0]
+                            result["published_content_ids"] = publication_ids
+                            raise
+                        result["publish_detail"] = detail
+                        publication_ids = save_wechat_publication(
+                            worker_store,
+                            account_id=run_config.wechat_appid,
+                            draft_id=draft_id, result=result,
+                            title=published_title, body_md=published_body,
+                            status="published", detail=detail,
+                            published_at=datetime.now(timezone.utc),
+                            placeholder_id=publication_id)
+                        publication_id = publication_ids[0]
+                        result["published_content_ids"] = publication_ids
+                    elif result.get("ok"):
+                        titles = worker_meta.get("title_candidates") or []
+                        published_title = str(
+                            result.get("title") or worker_meta.get("title_cn")
+                            or (titles[0] if titles else "") or "无标题")
+                        publication_ids = save_wechat_publication(
+                            worker_store,
+                            account_id=run_config.wechat_appid,
+                            draft_id=draft_id, result=result,
+                            title=published_title,
+                            body_md=worker_meta.get("body_md", ""),
+                            status="draft")
+                        publication_id = publication_ids[0]
+                        result["published_content_ids"] = publication_ids
                 if not result.get("ok"):
                     raise RuntimeError(result.get("error") or "微信推送失败")
                 if result.get("mode") == "publish":
@@ -4626,9 +5020,18 @@ def create_app(config: Config | None = None,
 
     @app.get("/api/draft/{draft_id}/publish/wechat/status")
     def draft_publish_wechat_status(draft_id: int):
+        store = get_store()
         state = _wechat_publish_state(draft_id)
         lock = wechat_publish_locks[draft_id]
         with lock:
+            if state["running"]:
+                return {
+                    "running": True, "done": False, "ok": False,
+                    "mode": state["mode"], "error": None, "result": None,
+                }
+            persisted = store.get_latest_wechat_publication(draft_id)
+            if persisted:
+                return publication_status_dict(persisted)
             return {
                 "running": state["running"], "done": state["done"],
                 "ok": state["ok"], "mode": state["mode"],
@@ -4771,6 +5174,8 @@ def create_app(config: Config | None = None,
             return JSONResponse({"ok": False, "error": "请输入激活码"},
                                 status_code=400)
         ok, msg = license_mgr.activate(key)
+        if ok:
+            _reload_evolution_scheduler()
         return JSONResponse({"ok": ok, "message": msg,
                              "status": license_mgr.status_dict()},
                             status_code=200 if ok else 400)
@@ -4778,7 +5183,605 @@ def create_app(config: Config | None = None,
     @app.post("/api/license/deactivate")
     def api_license_deactivate():
         license_mgr.deactivate()
+        _reload_evolution_scheduler()
         return JSONResponse({"ok": True, "status": license_mgr.status_dict()})
+
+    # ── Self-evolving content metrics ─────────────────────────────────────
+
+    @app.get("/evolution", response_class=HTMLResponse)
+    def evolution_page():
+        return _serve_spa()
+
+    @app.get("/api/evolution/settings")
+    def api_evolution_settings():
+        denied = LG.require(license_mgr, LF.EVOLUTION)
+        if denied:
+            return denied
+        store = get_store()
+        try:
+            settings = evolution_settings.from_store(store)
+            return {
+                "ok": True, "settings": settings.as_dict(),
+                "limits": evolution_settings.limits_dict(),
+            }
+        except ValueError as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)}, status_code=400)
+        finally:
+            store.conn.close()
+
+    @app.put("/api/evolution/settings")
+    def api_evolution_settings_save(payload: dict = Body(default={})):
+        denied = LG.require(license_mgr, LF.EVOLUTION)
+        if denied:
+            return denied
+        store = get_store()
+        try:
+            settings = evolution_settings.from_mapping(payload)
+            evolution_settings.save(store, settings)
+            _reload_evolution_scheduler()
+            return {
+                "ok": True, "settings": settings.as_dict(),
+                "limits": evolution_settings.limits_dict(),
+            }
+        except (TypeError, ValueError) as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)}, status_code=400)
+        finally:
+            store.conn.close()
+
+    @app.get("/api/evolution/status")
+    def api_evolution_status():
+        denied = LG.require(license_mgr, LF.EVOLUTION)
+        if denied:
+            return denied
+        store = get_store()
+        try:
+            settings = evolution_settings.from_store(store)
+            account_id = settings.account_id
+            feeds_cfg = load_feeds(feeds_path) if feeds_path.exists() \
+                else FeedsConfig(topics=[], sources=[])
+            sources = [
+                {
+                    "name": source.name, "url": source.url,
+                    "type": source.type, "enabled": source.enabled,
+                    "recommended_topics": list(source.recommended_topics),
+                    "recommend_reason": source.recommend_reason,
+                }
+                for source in feeds_cfg.sources
+                if source.origin == "evolution"
+            ]
+            latest_run = store.get_latest_evolution_run()
+            candidates = []
+            if latest_run:
+                candidates = list(
+                    latest_run.get("sources", {}).get(
+                        "discovery", {}).get("candidates", []))
+            return {
+                "ok": True,
+                "settings": settings.as_dict(),
+                "limits": evolution_settings.limits_dict(),
+                "license": license_mgr.status_dict(),
+                "scheduler": _evolution_scheduler_status(store),
+                "metrics": _metrics_status(store, account_id),
+                "scores": store.list_topic_scores(
+                    account_id=account_id or None, limit=50),
+                "styles": [
+                    evolution_styles_profile_summary(profile)
+                    for profile in store.list_topic_style_profiles(limit=100)
+                ],
+                "style_comparisons": store.style_comparison_summary(),
+                "sources": sources,
+                "candidates": candidates,
+                "latest_run": latest_run,
+                "runs": store.list_evolution_runs(limit=20),
+                "tasks": store.list_evolution_tasks(limit=50),
+                "drafts": store.list_evolution_drafts(limit=50),
+            }
+        except ValueError as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)}, status_code=400)
+        finally:
+            store.conn.close()
+
+    def evolution_styles_profile_summary(profile: dict) -> dict:
+        return {
+            "id": profile["id"], "topic_id": profile["topic_id"],
+            "name": profile["name"], "version": profile["version"],
+            "status": profile["status"], "scope": profile["scope"],
+            "sample_count": profile["sample_count"],
+            "sample_scores": profile["sample_scores"],
+            "created_at": profile["created_at"],
+            "activated_at": profile["activated_at"],
+        }
+
+    @app.get("/api/evolution/runs")
+    def api_evolution_runs(limit: int = Query(20, ge=1, le=100)):
+        denied = LG.require(license_mgr, LF.EVOLUTION)
+        if denied:
+            return denied
+        store = get_store()
+        try:
+            return {"ok": True, "items": store.list_evolution_runs(limit)}
+        finally:
+            store.conn.close()
+
+    @app.get("/api/evolution/runs/{run_id}")
+    def api_evolution_run(run_id: int):
+        denied = LG.require(license_mgr, LF.EVOLUTION)
+        if denied:
+            return denied
+        store = get_store()
+        try:
+            run = store.get_evolution_run(run_id)
+            if not run:
+                return JSONResponse(
+                    {"ok": False, "error": "进化运行不存在"}, status_code=404)
+            return {"ok": True, "run": run}
+        finally:
+            store.conn.close()
+
+    @app.post("/api/evolution/runs/{run_id}/stop")
+    def api_evolution_stop(run_id: int):
+        denied = LG.require(license_mgr, LF.EVOLUTION)
+        if denied:
+            return denied
+        store = get_store()
+        try:
+            if not store.request_evolution_stop(run_id):
+                return JSONResponse(
+                    {"ok": False, "error": "运行不存在或已经结束"},
+                    status_code=409)
+            return {"ok": True, "run_id": run_id, "cancel_requested": True}
+        finally:
+            store.conn.close()
+
+    @app.get("/api/evolution/tasks")
+    def api_evolution_tasks(
+            kind: str = "", limit: int = Query(50, ge=1, le=200)):
+        denied = LG.require(license_mgr, LF.EVOLUTION)
+        if denied:
+            return denied
+        if kind and kind not in {"sync", "analyze", "evolve"}:
+            return JSONResponse(
+                {"ok": False, "error": "进化任务类型无效"}, status_code=400)
+        store = get_store()
+        try:
+            return {
+                "ok": True,
+                "items": store.list_evolution_tasks(kind=kind or None, limit=limit),
+            }
+        finally:
+            store.conn.close()
+
+    @app.get("/api/evolution/tasks/{task_id}")
+    def api_evolution_task(task_id: int):
+        denied = LG.require(license_mgr, LF.EVOLUTION)
+        if denied:
+            return denied
+        store = get_store()
+        try:
+            task = store.get_evolution_task(task_id)
+            if not task:
+                return JSONResponse(
+                    {"ok": False, "error": "进化任务不存在"}, status_code=404)
+            return {"ok": True, "task": task}
+        finally:
+            store.conn.close()
+
+    @app.post("/api/evolution/tasks/{kind}/run")
+    def api_evolution_task_run(kind: str, payload: dict = Body(default={})):
+        denied = LG.require(license_mgr, LF.EVOLUTION)
+        if denied:
+            return denied
+        if kind not in {"sync", "analyze", "evolve"}:
+            return JSONResponse(
+                {"ok": False, "error": "进化任务类型无效"}, status_code=400)
+        try:
+            task = evolution_service.trigger(
+                kind, source=str(payload.get("source") or "manual"),
+                cycle_key=payload.get("cycle_key"),
+                request=payload.get("request") or {}, background=True)
+            return JSONResponse(
+                {"ok": True, "task": task, "started": True}, status_code=202)
+        except EvolutionTaskComplete as exc:
+            return {"ok": True, "task": exc.task, "started": False}
+        except (EvolutionTaskBusy, EvolutionTaskDependency) as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)}, status_code=409)
+        except (TypeError, ValueError) as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)}, status_code=400)
+
+    def _start_manual_evolution(mode: str):
+        denied = LG.require(license_mgr, LF.EVOLUTION)
+        if denied:
+            return denied
+        try:
+            task = evolution_service.trigger(
+                "evolve", source="manual", request={"mode": mode},
+                background=True)
+            return JSONResponse(
+                {"ok": True, "task": task, "started": True}, status_code=202)
+        except (EvolutionTaskBusy, EvolutionTaskDependency) as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)}, status_code=409)
+        except ValueError as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)}, status_code=400)
+
+    @app.post("/api/evolution/run")
+    def api_evolution_run_now():
+        return _start_manual_evolution("execute")
+
+    @app.post("/api/evolution/dry-run")
+    def api_evolution_dry_run():
+        return _start_manual_evolution("dry_run")
+
+    @app.get("/api/evolution/styles")
+    def api_evolution_styles():
+        denied = LG.require(license_mgr, LF.EVOLUTION)
+        if denied:
+            return denied
+        store = get_store()
+        try:
+            return {
+                "ok": True,
+                "items": [
+                    evolution_styles_profile_summary(profile)
+                    for profile in store.list_topic_style_profiles(limit=200)
+                ],
+            }
+        finally:
+            store.conn.close()
+
+    @app.get("/api/evolution/style-comparisons")
+    def api_evolution_style_comparisons(
+            evolution_run_id: int | None = Query(None, ge=1),
+            topic_id: str = "", shadow_style_profile_id: str = "",
+            status: str = "", limit: int = Query(50, ge=1, le=500)):
+        denied = LG.require(license_mgr, LF.EVOLUTION)
+        if denied:
+            return denied
+        if status and status not in {"pending", "completed", "partial", "failed"}:
+            return JSONResponse(
+                {"ok": False, "error": "影子对照状态无效"}, status_code=400)
+        store = get_store()
+        try:
+            return {
+                "ok": True,
+                "summary": store.style_comparison_summary(),
+                "items": store.list_style_comparisons(
+                    evolution_run_id=evolution_run_id,
+                    topic_id=topic_id.strip() or None,
+                    shadow_style_profile_id=shadow_style_profile_id.strip() or None,
+                    status=status or None, limit=limit),
+            }
+        finally:
+            store.conn.close()
+
+    @app.get("/api/evolution/style-comparisons/{comparison_id}")
+    def api_evolution_style_comparison(comparison_id: int):
+        denied = LG.require(license_mgr, LF.EVOLUTION)
+        if denied:
+            return denied
+        store = get_store()
+        try:
+            comparison = store.get_style_comparison(comparison_id)
+            if not comparison:
+                return JSONResponse(
+                    {"ok": False, "error": "影子对照不存在"}, status_code=404)
+            return {"ok": True, "comparison": comparison}
+        finally:
+            store.conn.close()
+
+    @app.get("/api/evolution/drafts")
+    def api_evolution_drafts(limit: int = Query(50, ge=1, le=200)):
+        denied = LG.require(license_mgr, LF.EVOLUTION)
+        if denied:
+            return denied
+        store = get_store()
+        try:
+            return {"ok": True, "items": store.list_evolution_drafts(limit)}
+        finally:
+            store.conn.close()
+
+    def _metrics_account_id(store: Store, value: str = "") -> str:
+        return (value or evolution_settings.from_store(store).account_id
+                or store.get_setting("wechat_appid")
+                or config.wechat_appid or "").strip()
+
+    def _metrics_status(store: Store, account_id: str) -> dict:
+        latest_import = store.get_latest_metric_import(account_id or None)
+        return {
+            "ok": True,
+            "account_id": account_id,
+            "overview": store.metrics_overview(account_id or None),
+            "capability": store.get_wechat_analytics_state(account_id) if account_id else None,
+            "latest_import": store.metric_import_batch_dict(latest_import),
+            "available_from": evolution_analytics.WECHAT_METRICS_AVAILABLE_FROM.isoformat(),
+        }
+
+    @app.get("/api/evolution/metrics/status")
+    def api_evolution_metrics_status(account_id: str = ""):
+        denied = LG.require(license_mgr, LF.EVOLUTION)
+        if denied:
+            return denied
+        store = get_store()
+        return _metrics_status(store, _metrics_account_id(store, account_id))
+
+    @app.get("/api/evolution/metrics")
+    def api_evolution_metrics(
+        account_id: str = "",
+        published_content_id: int | None = Query(None, ge=1),
+        start_date: str = "",
+        end_date: str = "",
+        limit: int = Query(200, ge=1, le=1000),
+    ):
+        denied = LG.require(license_mgr, LF.EVOLUTION)
+        if denied:
+            return denied
+        store = get_store()
+        account_id = _metrics_account_id(store, account_id)
+        try:
+            start = (evolution_analytics.normalise_date(start_date, "开始日期").isoformat()
+                     if start_date else None)
+            end = (evolution_analytics.normalise_date(end_date, "结束日期").isoformat()
+                   if end_date else None)
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        if start and end and start > end:
+            return JSONResponse(
+                {"ok": False, "error": "开始日期不能晚于结束日期"}, status_code=400)
+        snapshots = store.list_metric_snapshots(
+            account_id=account_id or None,
+            published_content_id=published_content_id,
+            start_date=start, end_date=end, limit=limit)
+        return {
+            "ok": True,
+            "account_id": account_id,
+            "overview": store.metrics_overview(account_id or None),
+            "items": snapshots,
+        }
+
+    @app.get("/api/evolution/scores")
+    def api_evolution_scores(
+        account_id: str = "",
+        age_bucket: int | None = Query(None, ge=1, le=7),
+        content_format: str = "",
+        start_date: str = "",
+        end_date: str = "",
+        limit: int = Query(200, ge=1, le=1000),
+    ):
+        denied = LG.require(license_mgr, LF.EVOLUTION)
+        if denied:
+            return denied
+        if age_bucket is not None and age_bucket not in evolution_scoring.AGE_BUCKETS:
+            return JSONResponse(
+                {"ok": False, "error": "年龄分桶只能是 1、3 或 7 天"},
+                status_code=400)
+        try:
+            start = (evolution_analytics.normalise_date(start_date, "开始日期").isoformat()
+                     if start_date else None)
+            end = (evolution_analytics.normalise_date(end_date, "结束日期").isoformat()
+                   if end_date else None)
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        if start and end and start > end:
+            return JSONResponse(
+                {"ok": False, "error": "开始日期不能晚于结束日期"}, status_code=400)
+        store = get_store()
+        account_id = _metrics_account_id(store, account_id)
+        result = evolution_scoring.score_topics(
+            store, account_id=account_id,
+            start_date=start, end_date=end)
+        items = result["items"]
+        if age_bucket is not None:
+            items = [item for item in items if item["age_bucket"] == age_bucket]
+        if content_format:
+            key = evolution_scoring.normalize_content_format(content_format)
+            items = [
+                item for item in items if item["content_format"] == key]
+        total = len(items)
+        return {
+            "ok": True,
+            "score_kind": result["score_kind"],
+            "score_version": result["score_version"],
+            "account_id": account_id,
+            "age_buckets": result["age_buckets"],
+            "weights": result["weights"],
+            "stat_window": result["stat_window"],
+            "input_hash": result["input_hash"],
+            "total": total,
+            "items": items[:limit],
+        }
+
+    @app.get("/api/evolution/topics/{topic_id}/evidence")
+    def api_evolution_topic_evidence(
+        topic_id: str,
+        account_id: str = "",
+        age_bucket: int | None = Query(None, ge=1, le=7),
+        content_format: str = "",
+        start_date: str = "",
+        end_date: str = "",
+    ):
+        denied = LG.require(license_mgr, LF.EVOLUTION)
+        if denied:
+            return denied
+        if age_bucket is not None and age_bucket not in evolution_scoring.AGE_BUCKETS:
+            return JSONResponse(
+                {"ok": False, "error": "年龄分桶只能是 1、3 或 7 天"},
+                status_code=400)
+        try:
+            start = (evolution_analytics.normalise_date(start_date, "开始日期").isoformat()
+                     if start_date else None)
+            end = (evolution_analytics.normalise_date(end_date, "结束日期").isoformat()
+                   if end_date else None)
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        if start and end and start > end:
+            return JSONResponse(
+                {"ok": False, "error": "开始日期不能晚于结束日期"}, status_code=400)
+        store = get_store()
+        account_id = _metrics_account_id(store, account_id)
+        result = evolution_scoring.score_topics(
+            store, account_id=account_id,
+            start_date=start, end_date=end)
+        format_key = (
+            evolution_scoring.normalize_content_format(content_format)
+            if content_format else None)
+        groups = []
+        for item in result["items"]:
+            if item["topic_id"] != topic_id:
+                continue
+            if age_bucket is not None and item["age_bucket"] != age_bucket:
+                continue
+            if format_key and item["content_format"] != format_key:
+                continue
+            key = (
+                item["account_id"], item["topic_id"], item["age_bucket"],
+                item["content_format"],
+            )
+            group = dict(item)
+            group["articles"] = result["evidence"].get(key, [])
+            groups.append(group)
+        if not groups:
+            return JSONResponse(
+                {"ok": False, "error": "该主题在所选范围内没有评分证据"},
+                status_code=404)
+        payload = {
+            "ok": True,
+            "score_kind": result["score_kind"],
+            "score_version": result["score_version"],
+            "account_id": account_id,
+            "topic_id": topic_id,
+            "topic_name": groups[0]["topic_name"],
+            "age_bucket": age_bucket,
+            "stat_window": result["stat_window"],
+            "input_hash": result["input_hash"],
+            "total_groups": len(groups),
+            "items": [
+                article for group in groups for article in group["articles"]
+            ],
+            "groups": groups,
+        }
+        if len(groups) == 1:
+            for field in (
+                "content_format", "sample_count", "score", "confidence",
+                "status", "status_label", "read_index", "comment_index",
+                "share_index", "finish_rate", "weights", "explanation",
+            ):
+                payload[field] = groups[0][field]
+        return payload
+
+    @app.get("/api/evolution/published-contents/unmatched")
+    def api_evolution_unmatched_contents(
+        account_id: str = "",
+        limit: int = Query(200, ge=1, le=1000),
+    ):
+        denied = LG.require(license_mgr, LF.EVOLUTION)
+        if denied:
+            return denied
+        store = get_store()
+        account_id = _metrics_account_id(store, account_id)
+        rows = store.list_unmatched_published_contents(
+            account_id=account_id or None, limit=limit)
+        items = []
+        for row in rows:
+            item = dict(row)
+            item["candidates"] = [
+                dict(candidate) for candidate in
+                store.list_published_content_candidates(int(row["id"]))
+            ]
+            items.append(item)
+        return {"ok": True, "account_id": account_id, "items": items}
+
+    @app.post("/api/evolution/sync-wechat")
+    def api_evolution_sync_wechat(
+        stat_date: str = Form(""),
+        account_id: str = Form(""),
+    ):
+        denied = LG.require(license_mgr, LF.EVOLUTION)
+        if denied:
+            return denied
+        store = get_store()
+        account_id = _metrics_account_id(store, account_id)
+        if not account_id:
+            return JSONResponse(
+                {"ok": False, "error": "请先配置微信 AppID"}, status_code=400)
+        try:
+            target = (evolution_analytics.normalise_date(stat_date, "统计日期")
+                      if stat_date else date.today() - timedelta(days=1))
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        if target < evolution_analytics.WECHAT_METRICS_AVAILABLE_FROM:
+            return JSONResponse(
+                {"ok": False, "error": "微信官方文章统计从 2025-11-01 开始提供"},
+                status_code=400)
+        if target > date.today():
+            return JSONResponse(
+                {"ok": False, "error": "统计日期不能晚于今天"}, status_code=400)
+        try:
+            task = evolution_service.trigger(
+                "sync", source="manual", cycle_key=f"date-{target.isoformat()}",
+                request={"stat_date": target.isoformat(), "account_id": account_id},
+                background=False)
+        except EvolutionTaskComplete as exc:
+            task = exc.task
+        except EvolutionTaskBusy as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)}, status_code=409)
+        result = dict(task.get("result") or {})
+        if task["status"] == "failed":
+            result.setdefault("ok", False)
+            result.setdefault("error", task.get("error") or "同步失败")
+            return JSONResponse(result, status_code=400)
+        result.setdefault("ok", True)
+        result.setdefault("status", task["status"])
+        result["task_id"] = task["id"]
+        return JSONResponse(result, status_code=200)
+
+    @app.post("/api/wechat/import-metrics")
+    async def api_wechat_import_metrics(
+        file: UploadFile = File(...),
+        account_id: str = Form(""),
+    ):
+        denied = LG.require(license_mgr, LF.EVOLUTION)
+        if denied:
+            return denied
+        store = get_store()
+        account_id = _metrics_account_id(store, account_id)
+        if not account_id:
+            return JSONResponse(
+                {"ok": False, "error": "请先配置微信 AppID，或填写导入账号 ID"},
+                status_code=400)
+        raw = await file.read(evolution_analytics.MAX_IMPORT_BYTES + 1)
+        try:
+            result = evolution_analytics.import_metrics_file(
+                store, file.filename or "metrics.csv", raw, account_id)
+        except evolution_analytics.MetricsValidationError as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc), "errors": exc.errors},
+                status_code=400)
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        return {"ok": True, **result}
+
+    @app.get("/api/wechat/metrics-template.csv")
+    def api_wechat_metrics_template():
+        denied = LG.require(license_mgr, LF.EVOLUTION)
+        if denied:
+            return denied
+        content = (
+            "统计日期,发布时间,msgid,文章标题,文章链接,阅读人数,阅读次数,"
+            "分享人数,评论数,收藏人数,点赞人数,看一看人数,阅读完成率,"
+            "送达阅读率,平均阅读时长,阅读来源,延迟\r\n"
+        ).encode("utf-8-sig")
+        return Response(
+            content,
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="metrics-template.csv"'},
+        )
 
     @app.get("/settings", response_class=HTMLResponse)
     def settings_page():

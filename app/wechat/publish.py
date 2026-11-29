@@ -42,6 +42,12 @@ _PUBLISH_STATUS_ERRORS = {
 }
 
 
+class WeChatPublishError(RuntimeError):
+    def __init__(self, message: str, detail: dict):
+        super().__init__(message)
+        self.detail = detail
+
+
 def wait_for_publish(client: WeChatClient, publish_id: str, *,
                      timeout: float = 300.0,
                      poll_interval: float = 2.0) -> dict:
@@ -65,9 +71,9 @@ def wait_for_publish(client: WeChatClient, publish_id: str, *,
                       or _PUBLISH_STATUS_ERRORS.get(status, "未知发布失败"))
             fail_idx = detail.get("fail_idx")
             suffix = f"，失败文章序号：{fail_idx}" if fail_idx is not None else ""
-            raise RuntimeError(
+            raise WeChatPublishError(
                 f"微信发布失败（状态 {status}：{reason}{suffix}，"
-                f"publish_id={publish_id}）")
+                f"publish_id={publish_id}）", detail)
         if time.monotonic() >= deadline:
             raise TimeoutError(
                 f"微信发布等待超时（publish_id={publish_id}）。任务可能仍在微信处理中，"

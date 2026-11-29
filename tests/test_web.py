@@ -821,6 +821,20 @@ def test_trigger_run(tmp_path):
     assert len(store.list_runs()) == 1
 
 
+def test_server_startup_recovers_interrupted_evolution_run(tmp_path):
+    cfg, store = setup_env(tmp_path)
+    feeds = tmp_path / "feeds.yaml"
+    feeds.write_text("topics: []\nsources: []\n", encoding="utf-8")
+    app = create_app(cfg, feeds_path=feeds)
+    run_id = store.create_evolution_run(mode="execute")
+    assert store.claim_evolution_run(run_id)
+
+    with TestClient(app) as client:
+        assert client.get("/api/stats").status_code == 200
+
+    assert store.get_evolution_run(run_id)["status"] == "interrupted"
+
+
 def test_archive_shows_rewrite_state(tmp_path):
     client, store, _ = make_client(tmp_path)
     art, _draft = seed(store)
@@ -890,7 +904,7 @@ def test_archive_rewrite_article(tmp_path):
 
     # Poll until rewrite completes (MockProvider is instant, so this is fast)
     import time
-    for _ in range(150):  # up to ~15s (cold-start imports can be slow)
+    for _ in range(450):  # up to ~45s (cold-start imports can be slow)
         status = client.get(f"/api/rewrite-status?article_id={art.id}").json()
         if status.get("done"):
             break
@@ -906,7 +920,7 @@ def test_archive_rewrite_article(tmp_path):
     # Rewrite again should overwrite (still exactly one draft)
     r2 = client.post(f"/archive/{art.id}/rewrite")
     assert r2.json()["started"] is True
-    for _ in range(150):
+    for _ in range(450):
         s2 = client.get(f"/api/rewrite-status?article_id={art.id}").json()
         if s2.get("done"):
             break
@@ -939,7 +953,7 @@ def test_archive_rewrite_promotion_footer_no_mechanical_append(tmp_path):
 
     # Poll until done
     import time
-    for _ in range(150):  # up to ~15s (cold-start imports can be slow)
+    for _ in range(450):  # up to ~45s (cold-start imports can be slow)
         status = client.get(f"/api/rewrite-status?article_id={art.id}").json()
         if status.get("done"):
             break

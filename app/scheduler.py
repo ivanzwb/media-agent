@@ -26,3 +26,21 @@ def start_if_enabled(store, runner: Callable[[], None]):
         return None
     scheduler.start()
     return scheduler
+
+
+def make_evolution_scheduler(
+        callbacks: dict[str, Callable[[], None]], settings, *,
+        enabled: bool) -> BackgroundScheduler:
+    scheduler = BackgroundScheduler(daemon=True)
+    if not enabled:
+        return scheduler
+    for kind, cron_expr in (
+            ("sync", settings.metrics_cron),
+            ("analyze", settings.analysis_cron),
+            ("evolve", settings.evolution_cron)):
+        scheduler.add_job(
+            callbacks[kind], trigger=CronTrigger.from_crontab(cron_expr),
+            id=f"evolution-{kind}", replace_existing=True,
+            max_instances=1, coalesce=True, misfire_grace_time=300,
+        )
+    return scheduler

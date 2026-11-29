@@ -195,7 +195,8 @@ def _fetch_full_article(url: str, timeout: float = 30.0,
 
 def fetch_feed(url: str, source_name: str, timeout: float = 30.0,
                render_js: bool = False,
-               proxy: str | None = None) -> list[Article]:
+               proxy: str | None = None,
+               enrich: bool = True) -> list[Article]:
     """Fetch and parse an RSS/Atom feed, with retry+backoff on transient errors.
 
     Transient failures (timeouts, connection errors, 5xx, 429) are retried up
@@ -214,4 +215,5 @@ def fetch_feed(url: str, source_name: str, timeout: float = 30.0,
     if xml is None:  # pragma: no cover
         raise RuntimeError(
             f"Failed to fetch feed: {url} after all retries and fallbacks")
-    return parse_feed(xml, source_name, render_js=render_js, proxy=proxy)
+    return parse_feed(
+        xml, source_name, enrich=enrich, render_js=render_js, proxy=proxy)

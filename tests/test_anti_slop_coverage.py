@@ -39,6 +39,7 @@ NO_PROSE = {
     "pipeline/recommender.py": 6,    # 子主题、关键词、源名、热度
     "pipeline/classifier.py": 1,     # 单个主题标签
     "pipeline/score.py": 1,          # 评分 JSON，理由不入库
+    "evolution/analysis.py": 1,     # 主题与写法画像，输出结构化 JSON
 }
 
 # 例外：风格学习产出的是「给写作模型的规则」，不是正文。照搬那段写作规则没有

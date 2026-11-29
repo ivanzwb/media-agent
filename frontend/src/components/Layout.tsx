@@ -15,6 +15,7 @@ const NAV = [
   { key: "/drafts", label: "草稿" },
   { key: "/series", label: "系列" },
   { key: "/sources", label: "来源" },
+  { key: "/evolution", label: "自我进化", pro: true },
   { key: "/settings", label: "设置" },
 ];
 
@@ -76,8 +77,18 @@ export default function Layout() {
         </Link>
         <Menu mode="horizontal" selectedKeys={[selectedKey(location.pathname)]}
           style={{ flex: 1, borderBottom: "none" }}
-          onClick={(e) => navigate(e.key)}
-          items={NAV.map((n) => ({ key: n.key, label: n.label }))} />
+          onClick={(e) => {
+            const item = NAV.find((n) => n.key === e.key);
+            if (item?.pro) openPro(e.key);
+            else navigate(e.key);
+          }}
+          items={NAV.map((n) => ({
+            key: n.key,
+            label: n.pro
+              ? <span>{n.label} <Tag color="gold" bordered={false}
+                style={{ marginInlineEnd: 0 }}>Pro</Tag></span>
+              : n.label,
+          }))} />
         <Link to="/settings" title="授权状态">{licTag}</Link>
         <Button icon={<SearchOutlined />} onClick={() => openPro("/search-create")}>
           搜索创作 <Tag color="gold" bordered={false} style={{ marginInlineEnd: 0 }}>Pro</Tag>
@@ -116,6 +127,7 @@ export default function Layout() {
           <li>平台同步 / 一键发布（公众号 / 头条 / 视频号）</li>
           <li>声音复刻配音</li>
           <li>定时调度</li>
+          <li>基于真实阅读与评论数据的自我进化内容闭环</li>
         </ul>
       </Modal>
     </AntLayout>

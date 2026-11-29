@@ -82,6 +82,12 @@ class Draft:
     citations: list[dict] = field(default_factory=list)
     search_meta: dict = field(default_factory=dict)
     series_id: int | None = None
+    evolution_run_id: int | None = None
+    evolution_topic_id: str | None = None
+    topic_score_id: int | None = None
+    style_profile_id: str | None = None
+    source_article_ids: list[int] = field(default_factory=list)
+    selection_reason: str = ""
     series_order: int | None = None
     series_part_label: str = ""
     prerequisites: list[str] = field(default_factory=list)

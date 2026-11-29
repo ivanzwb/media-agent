@@ -111,10 +111,14 @@ def test_search_create_single_flight_and_cancel(tmp_path, monkeypatch):
         "/api/search-create", json=valid_payload()).status_code == 200
     assert client.post(
         "/api/search-create", json=valid_payload()).status_code == 409
+    blocked_run = client.post("/run")
+    assert blocked_run.status_code == 200
+    assert blocked_run.json()["started"] is False
     assert client.post("/api/search-create/cancel").status_code == 200
     state = wait_terminal(client)
     assert state["status"] == "cancelled"
     assert state["error"] is None
+    assert client.post("/run").json()["started"] is True
 
 
 def test_cancel_after_restart_clears_stale_db_op(tmp_path):

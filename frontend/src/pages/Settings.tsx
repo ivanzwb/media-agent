@@ -364,6 +364,7 @@ export default function Settings() {
           },
           {
             key: "wechat", label: "公众号", forceRender: true, children: (
+              <>
               <Card title="公众号" size="small">
                 <Form.Item name="wechat_appid" label="AppID"><Input /></Form.Item>
                 <Form.Item name="wechat_appsecret" label={<>AppSecret {data.wechat_appsecret.set && <Tag color="green">已设置 {data.wechat_appsecret.masked}</Tag>}</>}>
@@ -381,6 +382,8 @@ export default function Settings() {
                   <Switch checkedChildren="仅粉丝" unCheckedChildren="所有人" />
                 </Form.Item>
               </Card>
+              {(lic.dev || (lic.features || []).includes("evolution")) && <WechatMetrics />}
+              </>
             ),
           },
           {
@@ -428,6 +431,92 @@ export default function Settings() {
         </div>
       </Form>
     </Space>
+  );
+}
+
+interface MetricsStatus {
+  account_id: string;
+  available_from: string;
+  overview: { articles: number; snapshots: number; anomalies: number; latest_stat_date: string | null };
+  capability: null | { status: string; message: string; api_available: number; last_attempt_at: string | null; last_success_at: string | null };
+  latest_import: { filename?: string; status?: string; stats?: Record<string, number> };
+}
+
+function WechatMetrics() {
+  const { message } = AntApp.useApp();
+  const [statDate, setStatDate] = useState("");
+  const [syncing, setSyncing] = useState(false);
+  const { data, refetch } = useQuery({
+    queryKey: ["wechat-metrics"],
+    queryFn: () => getJson<MetricsStatus>("/api/evolution/metrics/status"),
+  });
+
+  async function sync() {
+    setSyncing(true);
+    try {
+      const result = await postForm<{ ok: boolean; message: string; records: number }>(
+        "/api/evolution/sync-wechat", { stat_date: statDate });
+      if (result.ok) message.success(result.message || `已同步 ${result.records} 条指标`);
+      else message.error(result.message || "同步失败");
+      await refetch();
+    } catch (e: any) {
+      message.error(e?.response?.data?.error || e?.response?.data?.message || "同步失败");
+    } finally {
+      setSyncing(false);
+    }
+  }
+
+  const capability = data?.capability;
+
+  return (
+    <Card title="文章表现数据" size="small" style={{ marginTop: 16 }}
+      extra={<Button size="small" href="/api/wechat/metrics-template.csv" icon={<DownloadOutlined />}>下载 CSV 模板</Button>}>
+      <Paragraph type="secondary">
+        官方统计从 {data?.available_from || "2025-11-01"} 开始提供，按日保存累计阅读与评论快照。没有接口权限时，可从公众号后台导出 CSV/JSON 导入。
+      </Paragraph>
+      {capability && (
+        <Alert
+          type={capability.status === "available" || capability.status === "no_data" ? "success" : "warning"}
+          showIcon
+          message={capability.message}
+          style={{ marginBottom: 12 }}
+        />
+      )}
+      <Space wrap style={{ marginBottom: 12 }}>
+        <Tag>文章 {data?.overview.articles ?? 0}</Tag>
+        <Tag>快照 {data?.overview.snapshots ?? 0}</Tag>
+        <Tag color={data?.overview.anomalies ? "orange" : "green"}>异常 {data?.overview.anomalies ?? 0}</Tag>
+        {data?.overview.latest_stat_date && <Tag>最新 {data.overview.latest_stat_date}</Tag>}
+      </Space>
+      <Space wrap align="end">
+        <div>
+          <div style={{ marginBottom: 4 }}>统计日期</div>
+          <Input type="date" value={statDate} onChange={(e) => setStatDate(e.target.value)} style={{ width: 170 }} />
+        </div>
+        <Button type="primary" icon={<ReloadOutlined />} loading={syncing} onClick={sync}>同步官方数据</Button>
+        <Upload accept=".csv,.json,text/csv,application/json" showUploadList={false}
+          customRequest={async ({ file, onSuccess, onError }) => {
+            try {
+              const result = await postForm<{ ok: boolean; stats?: { records?: number }; duplicate_file?: boolean }>(
+                "/api/wechat/import-metrics", { file: file as File });
+              message.success(result.duplicate_file ? "该文件已导入过" : `已导入 ${result.stats?.records ?? 0} 条指标`);
+              await refetch();
+              onSuccess?.({});
+            } catch (e: any) {
+              const error = e?.response?.data?.error || "导入失败";
+              message.error(error);
+              onError?.(new Error(error));
+            }
+          }}>
+          <Button icon={<UploadOutlined />}>导入 CSV / JSON</Button>
+        </Upload>
+      </Space>
+      {data?.latest_import.filename && (
+        <Paragraph type="secondary" style={{ marginTop: 12, marginBottom: 0 }}>
+          最近导入：{data.latest_import.filename}，{data.latest_import.status === "done" ? "完成" : "失败"}
+        </Paragraph>
+      )}
+    </Card>
   );
 }
 
